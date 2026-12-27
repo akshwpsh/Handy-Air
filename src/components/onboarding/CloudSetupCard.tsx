@@ -16,20 +16,24 @@ interface CloudSetupCardProps {
   /// Advance the onboarding flow. The backend has already marked onboarding
   /// complete by the time this runs.
   onDone: () => void;
+  /// Whether the form shows. The screen owns it, to make room for the form.
+  expanded: boolean;
+  onExpandedChange: (expanded: boolean) => void;
   disabled?: boolean;
 }
 
 /// Lets a first-run user finish onboarding without downloading a local model,
 /// which is the whole point of the Transcription API on a low-end machine.
-/// Lives in its own file so `Onboarding.tsx` only gains a render line.
+/// Lives in its own file so the Model screen gains only a few lines.
 export const CloudSetupCard: React.FC<CloudSetupCardProps> = ({
   onDone,
+  expanded,
+  onExpandedChange,
   disabled = false,
 }) => {
   const { t } = useTranslation();
   const { refreshSettings } = useSettings();
 
-  const [expanded, setExpanded] = useState(false);
   const [baseUrl, setBaseUrl] = useState(DEFAULT_BASE_URL);
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState(DEFAULT_MODEL);
@@ -102,7 +106,7 @@ export const CloudSetupCard: React.FC<CloudSetupCardProps> = ({
           <button
             type="button"
             disabled={disabled}
-            onClick={() => setExpanded(true)}
+            onClick={() => onExpandedChange(true)}
             className="text-xs px-3 py-1.5 rounded-md border border-mid-gray/40 hover:bg-mid-gray/10 disabled:opacity-50 shrink-0"
           >
             {t("onboarding.transcriptionApi.setUp")}
@@ -194,7 +198,7 @@ export const CloudSetupCard: React.FC<CloudSetupCardProps> = ({
         </button>
         <button
           type="button"
-          onClick={() => setExpanded(false)}
+          onClick={() => onExpandedChange(false)}
           disabled={isBusy}
           className="text-xs text-text/60 hover:text-text underline disabled:opacity-50"
         >

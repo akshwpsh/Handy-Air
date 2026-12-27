@@ -12,15 +12,18 @@ pub struct CliArgs {
     #[arg(long)]
     pub no_tray: bool,
 
-    /// Toggle transcription on/off (sent to running instance)
+    /// Toggle transcription on/off (sent to the running instance, or starts
+    /// recording once Handy has launched)
     #[arg(long)]
     pub toggle_transcription: bool,
 
-    /// Toggle transcription with post-processing on/off (sent to running instance)
+    /// Toggle transcription with post-processing on/off (sent to the running
+    /// instance, or starts recording once Handy has launched)
     #[arg(long)]
     pub toggle_post_process: bool,
 
-    /// Cancel the current operation (sent to running instance)
+    /// Cancel the current operation (sent to the running instance; does
+    /// nothing if Handy isn't running yet)
     #[arg(long)]
     pub cancel: bool,
 
@@ -29,8 +32,9 @@ pub struct CliArgs {
     pub debug: bool,
 
     /// Transcribe this WAV (16 kHz mono) headlessly and exit. Runs the same
-    /// batch transcription path as the app — no mic, no VAD, no download
-    /// (the model must already be installed).
+    /// batch transcription path as the app — no mic, no silence removal, no
+    /// download (the model must already be installed). Long audio is still
+    /// chunked at pauses, as in the app.
     #[arg(short = 'f', long, value_name = "WAV")]
     pub transcribe_file: Option<PathBuf>,
 

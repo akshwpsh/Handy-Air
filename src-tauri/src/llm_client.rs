@@ -1,4 +1,4 @@
-use crate::settings::PostProcessProvider;
+use crate::settings::{PostProcessApiFormat, PostProcessProvider};
 use log::{debug, error, info};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, REFERER, USER_AGENT};
 use serde::{Deserialize, Serialize};
@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 #[derive(Debug, Serialize)]
 struct ChatMessage {
@@ -215,6 +216,48 @@ struct ChatMessageResponse {
     content: Option<String>,
 }
 
+/// Output budget for Anthropic Messages requests, where `max_tokens` is
+/// required. Ample for a cleaned-up dictation.
+const ANTHROPIC_MAX_TOKENS: u32 = 4096;
+
+#[derive(Debug, Serialize)]
+struct AnthropicMessagesRequest {
+    model: String,
+    max_tokens: u32,
+    messages: Vec<ChatMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicMessagesResponse {
+    content: Vec<AnthropicContentBlock>,
+    stop_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum AnthropicContentBlock {
+    Text {
+        text: String,
+    },
+    /// Thinking and any other non-text blocks
+    #[serde(other)]
+    Other,
+}
+
+impl AnthropicMessagesResponse {
+    fn into_text(self) -> Option<String> {
+        let text: String = self
+            .content
+            .into_iter()
+            .filter_map(|block| match block {
+                AnthropicContentBlock::Text { text } => Some(text),
+                AnthropicContentBlock::Other => None,
+            })
+            .collect();
+        (!text.is_empty()).then_some(text)
+    }
+}
+
 /// Build headers for API requests based on provider type
 fn build_headers(provider: &PostProcessProvider, api_key: &str) -> Result<HeaderMap, String> {
     let mut headers = HeaderMap::new();
@@ -233,7 +276,7 @@ fn build_headers(provider: &PostProcessProvider, api_key: &str) -> Result<Header
 
     // Provider-specific auth headers
     if !api_key.is_empty() {
-        if provider.id == "anthropic" {
+        if provider.api_format == PostProcessApiFormat::Anthropic {
             headers.insert(
                 "x-api-key",
                 HeaderValue::from_str(api_key)
@@ -252,13 +295,75 @@ fn build_headers(provider: &PostProcessProvider, api_key: &str) -> Result<Header
     Ok(headers)
 }
 
-/// Create an HTTP client with provider-specific headers
-fn create_client(provider: &PostProcessProvider, api_key: &str) -> Result<reqwest::Client, String> {
-    let headers = build_headers(provider, api_key)?;
-    reqwest::Client::builder()
-        .default_headers(headers)
+/// HTTP client with provider-specific headers. The headers are set per
+/// request, so every instance can share one connection pool and consecutive
+/// requests reuse an open connection instead of a new TCP + TLS handshake.
+struct ProviderClient {
+    client: &'static reqwest::Client,
+    headers: HeaderMap,
+}
+
+impl ProviderClient {
+    fn post(&self, url: &str) -> reqwest::RequestBuilder {
+        self.client.post(url).headers(self.headers.clone())
+    }
+
+    fn get(&self, url: &str) -> reqwest::RequestBuilder {
+        self.client.get(url).headers(self.headers.clone())
+    }
+}
+
+/// Whether the URL points at this machine. reqwest has no built-in proxy
+/// bypass for loopback, so a system proxy would otherwise capture requests to
+/// a local server.
+fn is_loopback(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Process-wide clients, one that follows the system proxy and one that
+/// connects directly for loopback providers. A short idle timeout and TCP
+/// keepalive keep the pool from handing out connections that died during sleep
+/// or a network change.
+fn shared_client(base_url: &str) -> Result<&'static reqwest::Client, String> {
+    static PROXIED: OnceLock<reqwest::Client> = OnceLock::new();
+    static DIRECT: OnceLock<reqwest::Client> = OnceLock::new();
+    let direct = is_loopback(base_url);
+    let cell = if direct { &DIRECT } else { &PROXIED };
+    if let Some(client) = cell.get() {
+        return Ok(client);
+    }
+    let mut builder = reqwest::Client::builder()
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(10));
+    if direct {
+        builder = builder.no_proxy();
+    }
+    let client = builder
         .build()
-        .map_err(|e| report_reqwest_error("Failed to build HTTP client", &e))
+        .map_err(|e| report_reqwest_error("Failed to build HTTP client", &e))?;
+    Ok(cell.get_or_init(|| client))
+}
+
+/// Create an HTTP client with provider-specific headers
+fn create_client(provider: &PostProcessProvider, api_key: &str) -> Result<ProviderClient, String> {
+    Ok(ProviderClient {
+        client: shared_client(&provider.base_url)?,
+        headers: build_headers(provider, api_key)?,
+    })
 }
 
 /// Format a bounded error source chain.
@@ -421,6 +526,10 @@ pub async fn send_chat_completion(
     temperature: Option<f32>,
     max_completion_tokens: Option<u32>,
 ) -> Result<Option<String>, String> {
+    if provider.api_format == PostProcessApiFormat::Anthropic {
+        return send_anthropic_message(provider, api_key, model, prompt).await;
+    }
+
     send_chat_completion_with_schema(
         provider,
         api_key,
@@ -611,24 +720,90 @@ pub async fn send_chat_completion_with_schema(
         .await
         .map_err(|e| report_reqwest_error("Failed to parse API response", &e))?;
 
-    let Some(choice) = completion.choices.first() else {
+    let Some(choice) = completion.choices.into_iter().next() else {
         return Ok(None);
     };
 
-    // A truncated answer is not a usable one: it ends mid-word, and pasting it
-    // would replace the user's dictation with a fragment of itself. Report it
-    // as an error so the caller keeps the original transcript instead.
+    // A response cut off at the provider's output limit is incomplete; pasting
+    // it would silently drop the end of the dictation (or, for structured
+    // output, paste unparseable JSON).
     if choice.finish_reason.as_deref() == Some("length") {
-        return Err(
-            "the model ran out of completion tokens and its answer was cut off".to_string(),
-        );
+        return Err("Response was truncated at the provider's output token limit".to_string());
     }
 
     Ok(choice
         .message
         .content
-        .clone()
         .map(|content| strip_reasoning_block(&content)))
+}
+
+/// Send a single-prompt request to an Anthropic Messages API (`/messages`).
+/// Used by every provider with the Anthropic format (the built-in Anthropic
+/// provider and a custom provider set to it). None of them use structured
+/// output, and thinking is off unless requested, so no reasoning fields are
+/// needed.
+async fn send_anthropic_message(
+    provider: &PostProcessProvider,
+    api_key: String,
+    model: &str,
+    prompt: String,
+) -> Result<Option<String>, String> {
+    let url = format!("{}/messages", provider.base_url.trim_end_matches('/'));
+
+    debug!(
+        "Sending Anthropic Messages request to: {}",
+        sanitized_url_for_log(&url)
+    );
+
+    let request_body = AnthropicMessagesRequest {
+        model: model.to_string(),
+        max_tokens: ANTHROPIC_MAX_TOKENS,
+        messages: vec![ChatMessage {
+            role: "user".to_string(),
+            content: prompt,
+        }],
+    };
+
+    let response = create_client(provider, &api_key)?
+        .post(&url)
+        .json(&request_body)
+        .send()
+        .await
+        .map_err(|e| report_reqwest_error("HTTP request failed", &e))?;
+    let status = response.status();
+    debug!(
+        "Anthropic Messages response received with status {} over {:?} from {}",
+        status,
+        response.version(),
+        sanitized_url(response.url())
+    );
+
+    if !status.is_success() {
+        let error_text = response
+            .text()
+            .await
+            .unwrap_or_else(|e| report_reqwest_error("Failed to read API error response", &e));
+        return Err(format!(
+            "API request failed with status {}: {}",
+            status, error_text
+        ));
+    }
+
+    let message: AnthropicMessagesResponse = response
+        .json()
+        .await
+        .map_err(|e| report_reqwest_error("Failed to parse API response", &e))?;
+
+    // A response cut off at the token budget is incomplete; pasting it would
+    // silently drop the end of the dictation.
+    if message.stop_reason.as_deref() == Some("max_tokens") {
+        return Err(format!(
+            "Response was truncated at the {} token limit",
+            ANTHROPIC_MAX_TOKENS
+        ));
+    }
+
+    Ok(message.into_text())
 }
 
 /// Fetch available models from an OpenAI-compatible API
@@ -646,6 +821,7 @@ pub async fn fetch_models(
 
     let response = client
         .get(&url)
+        .timeout(Duration::from_secs(15))
         .send()
         .await
         .map_err(|e| report_reqwest_error("Failed to fetch models", &e))?;
@@ -817,6 +993,14 @@ mod tests {
             allow_base_url_edit: true,
             models_endpoint: None,
             supports_structured_output: false,
+            api_format: PostProcessApiFormat::OpenAi,
+        }
+    }
+
+    fn anthropic_format_provider(base_url: &str) -> PostProcessProvider {
+        PostProcessProvider {
+            api_format: PostProcessApiFormat::Anthropic,
+            ..provider("custom", base_url)
         }
     }
 
@@ -877,6 +1061,28 @@ mod tests {
     fn log_url_sanitization_removes_credentials_and_tokens() {
         let url = "https://user:password@example.com/v1/models?api_key=secret#private";
         assert_eq!(sanitized_url_for_log(url), "https://example.com/v1/models");
+    }
+
+    #[test]
+    fn loopback_base_urls_bypass_the_proxy() {
+        for url in [
+            "http://localhost:8080/v1",
+            "http://LOCALHOST:8080/v1",
+            "http://llm.localhost/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://127.1.2.3/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(is_loopback(url), "{url} should be loopback");
+        }
+        for url in [
+            "https://api.openai.com/v1",
+            "http://192.168.1.5:8080/v1",
+            "http://localhost.example.com/v1",
+            "not a URL",
+        ] {
+            assert!(!is_loopback(url), "{url} should not be loopback");
+        }
     }
 
     #[test]
@@ -1281,5 +1487,111 @@ Cleaned text."
         // Remembered: the next request carries neither.
         ask_capped(&server, true).await.unwrap();
         assert_eq!(caps_sent(&server)[2..], [(false, None)]);
+    }
+
+    #[test]
+    fn anthropic_format_uses_api_key_headers() {
+        let headers = build_headers(
+            &anthropic_format_provider("https://example.com/anthropic/v1"),
+            "key",
+        )
+        .unwrap();
+        assert_eq!(headers["x-api-key"], "key");
+        assert_eq!(headers["anthropic-version"], "2023-06-01");
+        assert!(headers.get(AUTHORIZATION).is_none());
+
+        let headers =
+            build_headers(&provider("custom", "http://localhost:11434/v1"), "key").unwrap();
+        assert_eq!(headers[AUTHORIZATION], "Bearer key");
+        assert!(headers.get("x-api-key").is_none());
+    }
+
+    #[test]
+    fn anthropic_request_carries_required_max_tokens() {
+        let request = AnthropicMessagesRequest {
+            model: "claude-haiku".to_string(),
+            max_tokens: ANTHROPIC_MAX_TOKENS,
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+            }],
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["max_tokens"], ANTHROPIC_MAX_TOKENS);
+        assert_eq!(json["messages"][0]["role"], "user");
+        assert!(json.get("stream").is_none());
+        assert!(json.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn anthropic_response_keeps_only_text_blocks() {
+        let response: AnthropicMessagesResponse = serde_json::from_str(
+            r#"{"content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"Hello"},{"type":"text","text":" world"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(response.into_text().as_deref(), Some("Hello world"));
+
+        let empty: AnthropicMessagesResponse = serde_json::from_str(r#"{"content":[]}"#).unwrap();
+        assert_eq!(empty.into_text(), None);
+    }
+
+    #[tokio::test]
+    async fn anthropic_format_parses_messages_response() {
+        let base_url = serve_one_response(
+            "200 OK",
+            r#"{"type":"message","role":"assistant","content":[{"type":"text","text":"Cleaned text"}]}"#,
+        )
+        .await;
+        let result = send_chat_completion(
+            &anthropic_format_provider(&base_url),
+            "key".to_string(),
+            "claude-haiku",
+            "raw text".to_string(),
+            true,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(result, Ok(Some("Cleaned text".to_string())));
+    }
+
+    #[tokio::test]
+    async fn chat_completion_rejects_truncated_response() {
+        let base_url = serve_one_response(
+            "200 OK",
+            r#"{"choices":[{"message":{"content":"Cut off"},"finish_reason":"length"}]}"#,
+        )
+        .await;
+        let result = send_chat_completion(
+            &provider("custom", &base_url),
+            "key".to_string(),
+            "test-model",
+            "raw text".to_string(),
+            false,
+            None,
+            None,
+        )
+        .await;
+        assert!(result.unwrap_err().contains("truncated"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_format_rejects_truncated_response() {
+        let base_url = serve_one_response(
+            "200 OK",
+            r#"{"type":"message","stop_reason":"max_tokens","content":[{"type":"text","text":"Cut off"}]}"#,
+        )
+        .await;
+        let result = send_chat_completion(
+            &anthropic_format_provider(&base_url),
+            "key".to_string(),
+            "claude-haiku",
+            "raw text".to_string(),
+            true,
+            None,
+            None,
+        )
+        .await;
+        assert!(result.unwrap_err().contains("truncated"));
     }
 }

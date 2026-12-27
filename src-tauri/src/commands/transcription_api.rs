@@ -102,7 +102,7 @@ pub fn change_transcription_api_enabled_setting(
             log::warn!("Failed to unload the local model after enabling the API: {e}");
         }
     } else {
-        transcription_manager.initiate_model_load();
+        transcription_manager.initiate_model_load(false);
     }
 
     Ok(())

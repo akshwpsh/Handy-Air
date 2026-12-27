@@ -1,15 +1,17 @@
 use crate::audio_toolkit::{
-    list_input_devices,
+    audio::{AudioFrameCallback, LevelCallback},
     vad::{
         frames_for_duration_ms, EarshotVad, SmoothedVad, VAD_OFFLINE_HANGOVER_MS, VAD_ONSET_MS,
         VAD_PREFILL_MS, VAD_STREAMING_HANGOVER_MS,
     },
-    AudioRecorder, SileroVad, VadPolicy, VoiceActivityDetector,
+    CaptureSink, CaptureVad, SileroVad, SpeechScorer, VadPolicy, VoiceActivityDetector,
 };
 use crate::helpers::clamshell;
 use crate::managers::transcription::StreamRouter;
+use crate::notices::NoticeCode;
 use crate::settings::{get_settings, write_settings, AppSettings, VadBackend};
 use crate::utils;
+use handy_recorder::{Channels, EndReason, ErrorKind, Recorder, RecorderConfig, StartError};
 use log::{debug, error, info, trace, warn};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -100,12 +102,111 @@ fn set_mute(mute: bool) {
 
     #[cfg(target_os = "macos")]
     {
-        use std::process::Command;
-        let script = format!(
-            "set volume output muted {}",
-            if mute { "true" } else { "false" }
-        );
-        let _ = Command::new("osascript").args(["-e", &script]).output();
+        if !macos_output_mute::set(mute) {
+            use std::process::Command;
+            debug!("Output device has no mute switch CoreAudio can set; using osascript");
+            let script = format!(
+                "set volume output muted {}",
+                if mute { "true" } else { "false" }
+            );
+            let _ = Command::new("osascript").args(["-e", &script]).output();
+        }
+    }
+}
+
+/// The default output device's mute switch, through CoreAudio. It is the same
+/// switch AppleScript's `output muted` uses, but takes well under a
+/// millisecond instead of about 140 ms per osascript run.
+#[cfg(target_os = "macos")]
+mod macos_output_mute {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct PropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+
+    const fn fourcc(code: &[u8; 4]) -> u32 {
+        u32::from_be_bytes(*code)
+    }
+
+    const SYSTEM_OBJECT: u32 = 1;
+    const DEFAULT_OUTPUT_DEVICE: PropertyAddress = PropertyAddress {
+        selector: fourcc(b"dOut"),
+        scope: fourcc(b"glob"),
+        element: 0,
+    };
+    const OUTPUT_MUTE: PropertyAddress = PropertyAddress {
+        selector: fourcc(b"mute"),
+        scope: fourcc(b"outp"),
+        element: 0,
+    };
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    unsafe extern "C" {
+        fn AudioObjectGetPropertyData(
+            object: u32,
+            address: *const PropertyAddress,
+            qualifier_size: u32,
+            qualifier: *const c_void,
+            data_size: *mut u32,
+            data: *mut c_void,
+        ) -> i32;
+        fn AudioObjectSetPropertyData(
+            object: u32,
+            address: *const PropertyAddress,
+            qualifier_size: u32,
+            qualifier: *const c_void,
+            data_size: u32,
+            data: *const c_void,
+        ) -> i32;
+    }
+
+    fn read_u32(object: u32, address: &PropertyAddress) -> Option<u32> {
+        let mut value = 0_u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: value is a u32 and size says so. CoreAudio writes at most size bytes.
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                object,
+                address,
+                0,
+                std::ptr::null(),
+                &mut size,
+                (&mut value as *mut u32).cast(),
+            )
+        };
+        (status == 0).then_some(value)
+    }
+
+    fn default_output_device() -> Option<u32> {
+        read_u32(SYSTEM_OBJECT, &DEFAULT_OUTPUT_DEVICE).filter(|&id| id != 0)
+    }
+
+    pub fn get() -> Option<bool> {
+        read_u32(default_output_device()?, &OUTPUT_MUTE).map(|v| v != 0)
+    }
+
+    /// Returns false when the device has no mute switch CoreAudio can set.
+    pub fn set(mute: bool) -> bool {
+        let Some(device) = default_output_device() else {
+            return false;
+        };
+        let value = u32::from(mute);
+        // SAFETY: value is a u32 and the size passed says so.
+        let status = unsafe {
+            AudioObjectSetPropertyData(
+                device,
+                &OUTPUT_MUTE,
+                0,
+                std::ptr::null(),
+                std::mem::size_of::<u32>() as u32,
+                (&value as *const u32).cast(),
+            )
+        };
+        status == 0
     }
 }
 
@@ -200,6 +301,9 @@ fn get_mute() -> Option<bool> {
 fn get_mute() -> Option<bool> {
     use std::process::Command;
 
+    if let Some(muted) = macos_output_mute::get() {
+        return Some(muted);
+    }
     let out = Command::new("osascript")
         .args(["-e", "output muted of (get volume settings)"])
         .output()
@@ -266,29 +370,72 @@ enum DesiredMicrophone {
     Clamshell(String),
 }
 
-/// Result of resolving the persisted preference to a live cpal device.
-/// `device: None` means cpal should open the system default. The unavailable
-/// name is populated only when enumeration succeeded and confirmed that the
-/// user's regular selected microphone is missing.
+/// Result of resolving the persisted preference to a recorder device ID.
+/// `device: None` opens the system default. The unavailable name is populated
+/// only when enumeration succeeded and confirmed that the user's regular
+/// selected microphone is missing.
 struct MicrophoneResolution {
-    device: Option<cpal::Device>,
+    device: Option<String>,
+    /// The ID came from `cached_device`, so it may be stale.
+    from_cache: bool,
     unavailable_selected_microphone: Option<String>,
+}
+
+/// The VAD detector. A recording borrows it for its sink and `stop` hands it
+/// back; a recording whose sink is lost loses it, and the next one reloads it.
+enum VadSlot {
+    Unloaded,
+    Idle(CaptureVad),
+    /// Lent to the active recording. Keeps the frame size, so a microphone
+    /// opened meanwhile still gets VAD-sized chunks.
+    Lent {
+        frame_samples: usize,
+    },
+}
+
+/// An open microphone: the stream is running whether or not it is recording.
+struct OpenMicrophone {
+    recorder: Recorder<CaptureSink>,
+    /// Set when this recorder fails. Its own flag, so a failure handler that
+    /// runs late can't mark a replacement recorder failed.
+    failed: Arc<AtomicBool>,
+}
+
+impl OpenMicrophone {
+    fn needs_reopen(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+}
+
+/// The notice for a recording that couldn't start.
+pub fn recording_notice_code(error: &anyhow::Error) -> NoticeCode {
+    match error
+        .downcast_ref::<handy_recorder::Error>()
+        .map(handy_recorder::Error::kind)
+    {
+        Some(ErrorKind::PermissionDenied) => NoticeCode::MicPermissionDenied,
+        // A missing selected microphone falls back to the default, so this
+        // means there is no input device at all.
+        Some(ErrorKind::DeviceUnavailable) => NoticeCode::NoMicrophone,
+        _ => NoticeCode::RecordingFailed,
+    }
 }
 
 /* ──────────────────────────────────────────────────────────────── */
 
-fn create_audio_recorder(
+/// A fresh detector for `backend`, without Handy's smoothing: what a
+/// recording's VAD wraps, and what scores audio for long-form chunking, so
+/// every path uses the selected backend.
+pub fn create_detector(
     backend: VadBackend,
     app_handle: &tauri::AppHandle,
-    selected_channel: Option<u16>,
-    stream_router: Arc<StreamRouter>,
-) -> Result<AudioRecorder, anyhow::Error> {
-    let detector: Box<dyn VoiceActivityDetector> = match backend {
+) -> Result<Box<dyn SpeechScorer>, anyhow::Error> {
+    Ok(match backend {
         VadBackend::Silero => {
             let vad_path = app_handle
                 .path()
                 .resolve(
-                    "resources/models/silero_vad_v4.onnx",
+                    "resources/models/silero-vad-v6.2-F32.gguf",
                     tauri::path::BaseDirectory::Resource,
                 )
                 .map_err(|e| anyhow::anyhow!("Failed to resolve VAD path: {e}"))?;
@@ -301,54 +448,106 @@ fn create_audio_recorder(
             EarshotVad::new(EARSHOT_VAD_THRESHOLD)
                 .map_err(|e| anyhow::anyhow!("Failed to create EarshotVad: {e}"))?,
         ),
-    };
+    })
+}
 
-    // Earshot uses 16 ms frames while Silero uses 30 ms. Convert the existing
+/// A detector for `backend` with a recording's smoothing (pre-roll, onset,
+/// offline hangover): what keeps speech in a recording, and what cuts the
+/// silence out of other audio the same way.
+pub fn create_smoothed_detector(
+    backend: VadBackend,
+    app_handle: &tauri::AppHandle,
+) -> Result<SmoothedVad, anyhow::Error> {
+    let detector: Box<dyn VoiceActivityDetector> = create_detector(backend, app_handle)?;
+
+    // Earshot uses 16 ms frames while Silero uses 32 ms. Convert the existing
     // time-based capture profile to each detector's frame size so selecting a
     // backend does not shorten pre-roll, onset, or post-speech audio.
     let frame_samples = detector.frame_samples();
-    let prefill_frames = frames_for_duration_ms(VAD_PREFILL_MS, frame_samples);
+    Ok(SmoothedVad::new(
+        detector,
+        frames_for_duration_ms(VAD_PREFILL_MS, frame_samples),
+        frames_for_duration_ms(VAD_OFFLINE_HANGOVER_MS, frame_samples),
+        frames_for_duration_ms(VAD_ONSET_MS, frame_samples),
+    ))
+}
+
+fn create_capture_vad(
+    backend: VadBackend,
+    app_handle: &tauri::AppHandle,
+) -> Result<CaptureVad, anyhow::Error> {
+    let smoothed_vad = create_smoothed_detector(backend, app_handle)?;
+    let frame_samples = smoothed_vad.frame_samples();
     let offline_hangover_frames = frames_for_duration_ms(VAD_OFFLINE_HANGOVER_MS, frame_samples);
     let streaming_hangover_frames =
         frames_for_duration_ms(VAD_STREAMING_HANGOVER_MS, frame_samples);
-    let onset_frames = frames_for_duration_ms(VAD_ONSET_MS, frame_samples);
-    let smoothed_vad = SmoothedVad::new(
-        detector,
-        prefill_frames,
-        offline_hangover_frames,
-        onset_frames,
-    );
 
     info!(
         "Initialized {:?} VAD backend ({} samples/frame)",
         backend, frame_samples
     );
 
-    // Recorder with VAD, a spectrum-level callback that forwards level updates to
-    // the frontend, and an audio-frame callback that feeds live streaming via a
-    // shared `StreamRouter` (captured directly, not via Tauri state — see its docs).
-    let recorder = AudioRecorder::new()
-        .map_err(|e| anyhow::anyhow!("Failed to create AudioRecorder: {}", e))?
-        .with_vad(
-            Box::new(smoothed_vad),
-            offline_hangover_frames,
-            streaming_hangover_frames,
-        )
-        .with_selected_channel(selected_channel)
-        .with_level_callback({
-            let app_handle = app_handle.clone();
-            move |levels| {
-                utils::emit_levels(&app_handle, &levels);
-            }
-        })
-        .with_audio_callback({
-            let router = stream_router;
-            move |frame| {
-                router.feed(frame);
-            }
-        });
+    Ok(CaptureVad::new(
+        Box::new(smoothed_vad),
+        offline_hangover_frames,
+        streaming_hangover_frames,
+    ))
+}
 
-    Ok(recorder)
+/// 16 kHz mono in VAD-frame chunks, from `device` (`None`: the system
+/// default). `channel` picks one zero-based input channel; `None` averages
+/// them all.
+fn microphone_config(
+    device: Option<String>,
+    channel: Option<u16>,
+    take_headset: bool,
+    frames_per_chunk: usize,
+) -> RecorderConfig {
+    RecorderConfig {
+        device,
+        channels: channel.map_or(Channels::MixToMono, Channels::Only),
+        frames_per_chunk: Some(frames_per_chunk),
+        take_headset,
+        ..RecorderConfig::speech()
+    }
+}
+
+fn open_microphone(config: RecorderConfig) -> Result<OpenMicrophone, handy_recorder::Error> {
+    let failed = Arc::new(AtomicBool::new(false));
+    let recorder = Recorder::open_with_failure_handler(config, {
+        let failed = Arc::clone(&failed);
+        // handy-recorder logs the failure. The stream is rebuilt on the next
+        // start; a recording in progress keeps the audio captured before it.
+        move |_| failed.store(true, Ordering::Release)
+    })?;
+    Ok(OpenMicrophone { recorder, failed })
+}
+
+/// Opens with the selected channel, or averages all channels if the device
+/// doesn't have it (a different microphone than the one it was chosen on).
+fn open_microphone_on_channel(
+    device: Option<String>,
+    channel: Option<u16>,
+    take_headset: bool,
+    frames_per_chunk: usize,
+) -> Result<OpenMicrophone, handy_recorder::Error> {
+    match open_microphone(microphone_config(
+        device.clone(),
+        channel,
+        take_headset,
+        frames_per_chunk,
+    )) {
+        Err(error) if error.kind() == ErrorKind::InvalidChannel => {
+            warn!("{error}; averaging all input channels instead");
+            open_microphone(microphone_config(
+                device,
+                None,
+                take_headset,
+                frames_per_chunk,
+            ))
+        }
+        result => result,
+    }
 }
 
 /* ──────────────────────────────────────────────────────────────── */
@@ -378,13 +577,25 @@ pub struct AudioRecordingManager {
     mode: Arc<Mutex<MicrophoneMode>>,
     app_handle: tauri::AppHandle,
 
-    recorder: Arc<Mutex<Option<AudioRecorder>>>,
+    recorder: Arc<Mutex<Option<OpenMicrophone>>>,
+    vad: Arc<Mutex<VadSlot>>,
+    /// Zero-based input channel to record, or `None` to average them all.
+    /// Held here rather than read from settings, which are persisted only
+    /// after a channel change reopens successfully.
+    selected_channel: Arc<Mutex<Option<u16>>>,
+    /// Hold a Bluetooth headset on this Mac while recording. Held here for
+    /// the same reason as `selected_channel`.
+    airpods_mode: Arc<AtomicBool>,
+    /// Spectrum levels for the overlay.
+    on_levels: LevelCallback,
+    /// VAD-passed frames for live streaming, via a shared `StreamRouter`
+    /// (captured directly, not via Tauri state — see its docs).
+    on_audio: AudioFrameCallback,
     is_open: Arc<Mutex<bool>>,
     is_recording: Arc<Mutex<bool>>,
     mute_state: Arc<Mutex<MuteState>>,
     close_generation: Arc<AtomicU64>,
     cancel_generation: Arc<AtomicU64>,
-    stream_router: Arc<StreamRouter>,
     /// Lock-free mirror of "is the state in {Recording, Stopping}",
     /// maintained by `set_state()`. The hot-path `is_recording()` reads THIS
     /// instead of the std `state` mutex, so a UI poll can no longer deadlock
@@ -395,13 +606,15 @@ pub struct AudioRecordingManager {
     /// stopped or cancelled. This prevents a slow device from producing a late
     /// "ready" indication for a session the user already ended.
     capture_generation: Arc<AtomicU64>,
-    /// Resolution of a *named* microphone (selected or clamshell) to its cpal
-    /// device, cached so on-demand recording starts skip the full device
-    /// enumeration (~40-110ms). Keyed by the resolved name, so a settings
-    /// change misses naturally; cleared when an open fails (device unplugged)
-    /// so the retry re-enumerates. The system-default case is never cached —
-    /// the recorder resolves the current default itself, cheaply.
-    cached_device: Arc<Mutex<Option<(String, cpal::Device)>>>,
+    /// Resolution of a *named* microphone (selected or clamshell) to its
+    /// recorder device ID, cached so on-demand recording starts skip an extra
+    /// device enumeration. Keyed by the resolved name, so a settings change
+    /// misses naturally; cleared when an open fails (device unplugged) so the
+    /// retry re-enumerates. The system-default case is never cached — the
+    /// recorder resolves the current default itself.
+    cached_device: Arc<Mutex<Option<(String, String)>>>,
+    /// The last recording was all-zero samples, not just audio without speech.
+    last_input_silent: Arc<AtomicBool>,
 }
 
 impl AudioRecordingManager {
@@ -418,21 +631,32 @@ impl AudioRecordingManager {
             MicrophoneMode::OnDemand
         };
 
+        let on_levels: LevelCallback = {
+            let app_handle = app.clone();
+            Arc::new(move |levels| utils::emit_levels(&app_handle, &levels))
+        };
+        let on_audio: AudioFrameCallback = Arc::new(move |frame| stream_router.feed(frame));
+
         let manager = Self {
             state: Arc::new(Mutex::new(RecordingState::Idle)),
             mode: Arc::new(Mutex::new(mode.clone())),
             app_handle: app.clone(),
 
             recorder: Arc::new(Mutex::new(None)),
+            vad: Arc::new(Mutex::new(VadSlot::Unloaded)),
+            selected_channel: Arc::new(Mutex::new(settings.selected_channel)),
+            airpods_mode: Arc::new(AtomicBool::new(settings.airpods_mode)),
+            on_levels,
+            on_audio,
             is_open: Arc::new(Mutex::new(false)),
             is_recording: Arc::new(Mutex::new(false)),
             mute_state: Arc::new(Mutex::new(MuteState::default())),
             close_generation: Arc::new(AtomicU64::new(0)),
             cancel_generation: Arc::new(AtomicU64::new(0)),
-            stream_router,
             recording_active: Arc::new(AtomicBool::new(false)),
             capture_generation: Arc::new(AtomicU64::new(0)),
             cached_device: Arc::new(Mutex::new(None)),
+            last_input_silent: Arc::new(AtomicBool::new(false)),
         };
 
         // Always-on?  Open immediately.
@@ -478,6 +702,7 @@ impl AudioRecordingManager {
                 debug!("device resolve: no mic configured -> system default");
                 return MicrophoneResolution {
                     device: None,
+                    from_cache: false,
                     unavailable_selected_microphone: None,
                 };
             }
@@ -485,13 +710,14 @@ impl AudioRecordingManager {
             DesiredMicrophone::Clamshell(name) => (name, None),
         };
 
-        // Cache hit: skip the full enumeration. A stale device (unplugged)
+        // Cache hit: skip the enumeration. A stale ID (device unplugged)
         // fails at open, where the caller invalidates and retries fresh.
-        if let Some((cached_name, device)) = self.cached_device.lock().unwrap().as_ref() {
+        if let Some((cached_name, id)) = self.cached_device.lock().unwrap().as_ref() {
             if *cached_name == device_name {
                 debug!("device resolve: cache hit for '{}'", device_name);
                 return MicrophoneResolution {
-                    device: Some(device.clone()),
+                    device: Some(id.clone()),
+                    from_cache: true,
                     unavailable_selected_microphone: None,
                 };
             }
@@ -501,12 +727,12 @@ impl AudioRecordingManager {
         // itself succeeded. A backend enumeration error may be transient and
         // must not erase the user's persisted preference.
         let enumerate_started = Instant::now();
-        let (device, enumeration_succeeded) = match list_input_devices() {
+        let (device, enumeration_succeeded) = match handy_recorder::list_input_devices() {
             Ok(devices) => (
                 devices
                     .into_iter()
                     .find(|d| d.name == device_name)
-                    .map(|d| d.device),
+                    .map(|d| d.id),
                 true,
             ),
             Err(e) => {
@@ -519,8 +745,8 @@ impl AudioRecordingManager {
             enumerate_started.elapsed(),
             device.is_some()
         );
-        if let Some(d) = &device {
-            *self.cached_device.lock().unwrap() = Some((device_name, d.clone()));
+        if let Some(id) = &device {
+            *self.cached_device.lock().unwrap() = Some((device_name, id.clone()));
         }
 
         let unavailable_selected_microphone = if enumeration_succeeded && device.is_none() {
@@ -530,6 +756,7 @@ impl AudioRecordingManager {
         };
         MicrophoneResolution {
             device,
+            from_cache: false,
             unavailable_selected_microphone,
         }
     }
@@ -578,6 +805,58 @@ impl AudioRecordingManager {
         });
     }
 
+    /* ---------- VAD --------------------------------------------------------- */
+
+    pub fn preload_vad(&self) -> Result<(), anyhow::Error> {
+        let mut vad = self.vad.lock().unwrap();
+        if matches!(*vad, VadSlot::Unloaded) {
+            let settings = get_settings(&self.app_handle);
+            *vad = VadSlot::Idle(create_capture_vad(settings.vad_backend, &self.app_handle)?);
+        }
+        Ok(())
+    }
+
+    /// Samples per VAD frame: the chunk size the microphone is opened with.
+    fn vad_frame_samples(&self) -> Result<usize, anyhow::Error> {
+        self.preload_vad()?;
+        match &*self.vad.lock().unwrap() {
+            VadSlot::Idle(vad) => Ok(vad.frame_samples()),
+            VadSlot::Lent { frame_samples } => Ok(*frame_samples),
+            VadSlot::Unloaded => unreachable!("preload_vad just loaded it"),
+        }
+    }
+
+    /// Lends the detector to a recording.
+    /// Lends the detector to a new recording. Called only while idle.
+    fn lend_vad(&self) -> Result<CaptureVad, anyhow::Error> {
+        {
+            let mut slot = self.vad.lock().unwrap();
+            // No recording is active, so a lent detector went with a lost sink.
+            if matches!(*slot, VadSlot::Lent { .. }) {
+                warn!("The last recording did not return its VAD detector; reloading it");
+                *slot = VadSlot::Unloaded;
+            }
+        }
+        self.preload_vad()?;
+        let mut slot = self.vad.lock().unwrap();
+        match std::mem::replace(&mut *slot, VadSlot::Unloaded) {
+            VadSlot::Idle(vad) => {
+                *slot = VadSlot::Lent {
+                    frame_samples: vad.frame_samples(),
+                };
+                Ok(vad)
+            }
+            other => {
+                *slot = other;
+                Err(anyhow::anyhow!("VAD is not available"))
+            }
+        }
+    }
+
+    fn return_vad(&self, vad: CaptureVad) {
+        *self.vad.lock().unwrap() = VadSlot::Idle(vad);
+    }
+
     /* ---------- microphone life-cycle -------------------------------------- */
 
     /// Applies mute if mute_while_recording is enabled and stream is open.
@@ -620,33 +899,19 @@ impl AudioRecordingManager {
         }
     }
 
-    pub fn preload_vad(&self) -> Result<(), anyhow::Error> {
-        let mut recorder_opt = self.recorder.lock().unwrap();
-        if recorder_opt.is_none() {
-            let settings = get_settings(&self.app_handle);
-            *recorder_opt = Some(create_audio_recorder(
-                settings.vad_backend,
-                &self.app_handle,
-                settings.selected_channel,
-                Arc::clone(&self.stream_router),
-            )?);
-        }
-        Ok(())
-    }
-
     pub fn start_microphone_stream(&self) -> Result<(), anyhow::Error> {
         let mut open_flag = self.is_open.lock().unwrap();
         if *open_flag {
-            // `is_open` only records that we opened a stream at some point, not
-            // that one is still running. If capture has since failed (mic
-            // unplugged mid-session, USB dropout), rebuild it before the next
-            // recording instead of handing the caller a stalled recorder.
+            // `is_open` only records that we opened a stream, not that it is
+            // still running. If the recorder has since failed (mic unplugged,
+            // stalled, permission revoked), rebuild it before the next
+            // recording instead of handing the caller a failed recorder.
             let needs_reopen = self
                 .recorder
                 .lock()
                 .unwrap()
                 .as_ref()
-                .is_some_and(|rec| rec.needs_reopen());
+                .is_none_or(OpenMicrophone::needs_reopen);
 
             if !needs_reopen {
                 // trace, not debug: with the aliveness check in
@@ -656,7 +921,7 @@ impl AudioRecordingManager {
                 return Ok(());
             }
 
-            warn!("Microphone stream is no longer running (device disconnected?); reopening");
+            warn!("Microphone stream failed; reopening");
 
             // Torn down inline rather than via stop_microphone_stream(), which
             // takes the `is_open` lock we are already holding.
@@ -667,10 +932,10 @@ impl AudioRecordingManager {
                     mute_guard.did_mute = false;
                 }
             }
-            if let Some(rec) = self.recorder.lock().unwrap().as_mut() {
-                let _ = rec.close();
+            let failed = self.recorder.lock().unwrap().take();
+            if let Some(microphone) = failed {
+                self.close_microphone(microphone);
             }
-            *self.is_recording.lock().unwrap() = false;
             *open_flag = false;
             self.invalidate_device_cache();
             // Fall through to the same fresh resolution and fallback path used
@@ -694,39 +959,50 @@ impl AudioRecordingManager {
         // Get the selected device from settings, considering clamshell mode.
         // No pre-flight enumeration here: when nothing is configured the
         // recorder resolves the system default itself, and a machine with no
-        // input devices at all fails inside open() with the same
-        // "No input device found" error this used to check for.
+        // input devices at all fails inside open() with `DeviceUnavailable`.
         let settings = get_settings(&self.app_handle);
         let resolve_started = Instant::now();
         let mut resolution = self.resolve_microphone_device(&settings);
         let resolve_elapsed = resolve_started.elapsed();
 
-        // Ensure VAD is loaded if it wasn't for whatever reason
+        // Ensure VAD is loaded if it wasn't for whatever reason; its frame
+        // size is the chunk size.
         let vad_started = Instant::now();
-        self.preload_vad()?;
+        let frames_per_chunk = self.vad_frame_samples()?;
         let vad_elapsed = vad_started.elapsed();
 
+        let channel = *self.selected_channel.lock().unwrap();
+        let take_headset = self.airpods_mode.load(Ordering::Acquire);
         let open_started = Instant::now();
-        let mut recorder_opt = self.recorder.lock().unwrap();
-        if let Some(rec) = recorder_opt.as_mut() {
-            if let Err(first_err) = rec.open(resolution.device.clone()) {
-                // A cached device or config may have gone stale (unplugged,
-                // rate/format changed). Re-resolve from a fresh enumeration and
-                // retry once before surfacing the error.
+        let microphone = match open_microphone_on_channel(
+            resolution.device.clone(),
+            channel,
+            take_headset,
+            frames_per_chunk,
+        ) {
+            Err(first_err) if resolution.from_cache => {
+                // The cached device ID may have gone stale (unplugged).
+                // Re-resolve from a fresh enumeration and retry once before
+                // surfacing the error.
                 warn!("Recorder open failed ({first_err}); re-resolving device and retrying once");
                 self.invalidate_device_cache();
                 resolution = self.resolve_microphone_device(&settings);
-                rec.open(resolution.device.clone())
-                    .map_err(|e| anyhow::anyhow!("Failed to open recorder: {}", e))?;
+                open_microphone_on_channel(
+                    resolution.device.clone(),
+                    channel,
+                    take_headset,
+                    frames_per_chunk,
+                )
             }
-        }
+            result => result,
+        }?;
         debug!(
             "mic stream breakdown: device_resolve={:?} vad_ensure={:?} open={:?}",
             resolve_elapsed,
             vad_elapsed,
             open_started.elapsed()
         );
-        drop(recorder_opt);
+        *self.recorder.lock().unwrap() = Some(microphone);
 
         *open_flag = true;
         if let Some(unavailable_name) = resolution.unavailable_selected_microphone {
@@ -734,11 +1010,9 @@ impl AudioRecordingManager {
             // failed fallback must not erase the user's microphone preference.
             self.persist_default_microphone_after_fallback(&unavailable_name);
         }
-        // This timing covers through cpal's stream.play() returning — i.e. the
-        // point cpal surfaces as "stream running." It does NOT guarantee the
-        // host audio device is producing samples yet; the first input callback
-        // fires asynchronously one buffer period later (hardware dependent,
-        // typically ~10–200ms on macOS, longer on Bluetooth/USB).
+        // The stream is running, but the device may not be delivering audio
+        // yet (Bluetooth can take seconds); a recording's readiness waits for
+        // its first chunk.
         info!(
             "Microphone stream initialized in {:?}",
             start_time.elapsed()
@@ -760,17 +1034,66 @@ impl AudioRecordingManager {
             mute_guard.did_mute = false;
         }
 
-        if let Some(rec) = self.recorder.lock().unwrap().as_mut() {
-            // If still recording, stop first.
-            if *self.is_recording.lock().unwrap() {
-                let _ = rec.stop();
-                *self.is_recording.lock().unwrap() = false;
-            }
-            let _ = rec.close();
+        let microphone = self.recorder.lock().unwrap().take();
+        if let Some(microphone) = microphone {
+            self.close_microphone(microphone);
         }
 
         *open_flag = false;
         debug!("Microphone stream stopped");
+    }
+
+    /// Closes a microphone, first discarding any recording on it (its
+    /// detector comes back).
+    fn close_microphone(&self, microphone: OpenMicrophone) {
+        let mut is_recording = self.is_recording.lock().unwrap();
+        if *is_recording {
+            let _ = self.collect_recording(&microphone);
+            *is_recording = false;
+        }
+        if let Err(e) = microphone.recorder.close() {
+            warn!("Closing the microphone failed: {e}");
+        }
+    }
+
+    /// Stops the recording on `microphone`, returning its audio and taking
+    /// back the detector it borrowed.
+    fn collect_recording(&self, microphone: &OpenMicrophone) -> Vec<f32> {
+        match microphone.recorder.stop() {
+            Ok(stopped) => {
+                match &stopped.end_reason {
+                    EndReason::StopCalled => {}
+                    EndReason::RecorderFailed(error) => {
+                        microphone.failed.store(true, Ordering::Release);
+                        warn!("Recording cut short by a microphone failure; keeping the audio before it: {error}");
+                    }
+                    EndReason::SinkPanicked(message) => {
+                        error!("Recording cut short; audio processing panicked: {message}");
+                    }
+                }
+                if stopped.dropped_frames > 0 {
+                    warn!(
+                        "Recording completed after dropping {} microphone frames",
+                        stopped.dropped_frames
+                    );
+                }
+                let captured = stopped.sink.finish();
+                self.return_vad(captured.vad);
+                self.last_input_silent
+                    .store(captured.input_silent, Ordering::Release);
+                captured.samples
+            }
+            Err(e) => {
+                // The recording and its detector are lost with the sink.
+                error!("Failed to stop recording: {e}");
+                self.last_input_silent.store(false, Ordering::Release);
+                if e.kind() != ErrorKind::NotRecording {
+                    microphone.failed.store(true, Ordering::Release);
+                }
+                *self.vad.lock().unwrap() = VadSlot::Unloaded;
+                Vec::new()
+            }
+        }
     }
 
     /* ---------- mode switching --------------------------------------------- */
@@ -817,54 +1140,76 @@ impl AudioRecordingManager {
         &self,
         binding_id: &str,
         vad_policy: VadPolicy,
-    ) -> Result<RecordingReadiness, String> {
+    ) -> Result<RecordingReadiness, anyhow::Error> {
         let mut state = self.state.lock().unwrap();
+        if !matches!(*state, RecordingState::Idle) {
+            return Err(anyhow::anyhow!("Already recording"));
+        }
 
-        if let RecordingState::Idle = *state {
-            // Cancel any pending lazy close (no-op in always-on mode, where
-            // closes are never scheduled).
-            self.close_generation.fetch_add(1, Ordering::SeqCst);
+        // Cancel any pending lazy close (no-op in always-on mode, where
+        // closes are never scheduled).
+        self.close_generation.fetch_add(1, Ordering::SeqCst);
+
+        // A recorder can fail just before this start, ahead of its failure
+        // handler; the start then reports it. Reopen and try once more.
+        let mut reopened = false;
+        loop {
             // Opens the stream in on-demand mode. In always-on mode the stream
             // is normally already open and this is a cheap aliveness check —
-            // but if the capture worker died (device disconnect), it rebuilds
-            // the stream instead of leaving every subsequent start wedged on
-            // "Recorder not available".
+            // but if the recorder failed (device disconnect), it rebuilds the
+            // stream instead of leaving every subsequent start wedged.
             if let Err(e) = self.start_microphone_stream() {
-                let msg = format!("{e}");
-                error!("Failed to open microphone stream: {msg}");
-                return Err(msg);
+                error!("Failed to open microphone stream: {e}");
+                return Err(e);
             }
 
-            if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
-                match rec.start(vad_policy) {
-                    Ok(receiver) => {
-                        let generation = self.capture_generation.fetch_add(1, Ordering::AcqRel) + 1;
-                        *self.is_recording.lock().unwrap() = true;
-                        self.set_state(
-                            &mut state,
-                            RecordingState::Recording {
-                                binding_id: binding_id.to_string(),
-                            },
-                        );
-                        debug!("Recording requested for binding {binding_id}");
-                        return Ok(RecordingReadiness {
-                            receiver,
-                            generation,
-                        });
+            let (ready_tx, receiver) = mpsc::channel();
+            let sink = CaptureSink::new(
+                self.lend_vad()?,
+                vad_policy,
+                Arc::clone(&self.on_levels),
+                Arc::clone(&self.on_audio),
+                ready_tx,
+            );
+
+            let recorder = self.recorder.lock().unwrap();
+            let Some(microphone) = recorder.as_ref() else {
+                self.return_vad(sink.into_vad());
+                return Err(anyhow::anyhow!("Recorder not available"));
+            };
+            match microphone.recorder.start(sink) {
+                Ok(()) => {
+                    let generation = self.capture_generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    *self.is_recording.lock().unwrap() = true;
+                    self.set_state(
+                        &mut state,
+                        RecordingState::Recording {
+                            binding_id: binding_id.to_string(),
+                        },
+                    );
+                    debug!("Recording requested for binding {binding_id}");
+                    return Ok(RecordingReadiness {
+                        receiver,
+                        generation,
+                    });
+                }
+                Err(StartError { error, sink }) => {
+                    self.return_vad(sink.into_vad());
+                    if reopened || error.kind() == ErrorKind::AlreadyRecording {
+                        return Err(anyhow::Error::new(error).context("Failed to start recorder"));
                     }
-                    Err(error) => return Err(format!("Failed to start recorder: {error}")),
+                    warn!("Microphone failed before this recording ({error}); reopening");
+                    microphone.failed.store(true, Ordering::Release);
+                    reopened = true;
                 }
             }
-            Err("Recorder not available".to_string())
-        } else {
-            Err("Already recording".to_string())
         }
     }
 
     /// Replace the VAD implementation while idle. If the microphone stream is
     /// currently warm (always-on or lazy-close mode), reopen it with the new
-    /// detector before reporting success. A failed reopen restores the previous
-    /// recorder so the persisted setting can remain unchanged.
+    /// detector's chunk size before reporting success. A failed reopen restores
+    /// the previous detector so the persisted setting can remain unchanged.
     pub fn update_vad_backend(&self, backend: VadBackend) -> Result<(), anyhow::Error> {
         let state = self.state.lock().unwrap();
         if !matches!(*state, RecordingState::Idle) {
@@ -873,30 +1218,20 @@ impl AudioRecordingManager {
             ));
         }
 
-        let settings = get_settings(&self.app_handle);
-        let replacement = create_audio_recorder(
-            backend,
-            &self.app_handle,
-            settings.selected_channel,
-            Arc::clone(&self.stream_router),
-        )?;
+        let replacement = create_capture_vad(backend, &self.app_handle)?;
         let was_open = *self.is_open.lock().unwrap();
 
-        // Invalidate any delayed close before swapping the recorder it targets.
+        // Invalidate any delayed close before swapping the detector.
         self.close_generation.fetch_add(1, Ordering::SeqCst);
         if was_open {
             self.stop_microphone_stream();
         }
 
-        let previous_recorder = self.recorder.lock().unwrap().replace(replacement);
+        let previous =
+            std::mem::replace(&mut *self.vad.lock().unwrap(), VadSlot::Idle(replacement));
         if was_open {
             if let Err(change_error) = self.start_microphone_stream() {
-                // Ensure a partially opened replacement cannot retain capture
-                // resources before restoring the known-good detector.
-                if let Some(recorder) = self.recorder.lock().unwrap().as_mut() {
-                    let _ = recorder.close();
-                }
-                *self.recorder.lock().unwrap() = previous_recorder;
+                *self.vad.lock().unwrap() = previous;
 
                 if let Err(rollback_error) = self.start_microphone_stream() {
                     error!(
@@ -941,20 +1276,43 @@ impl AudioRecordingManager {
             ));
         }
 
-        let previous_channel = get_settings(&self.app_handle).selected_channel;
         let was_open = *self.is_open.lock().unwrap();
         if was_open {
             self.close_generation.fetch_add(1, Ordering::SeqCst);
             self.stop_microphone_stream();
         }
-        if let Some(recorder) = self.recorder.lock().unwrap().as_mut() {
-            recorder.set_selected_channel(selected_channel);
-        }
+        let previous_channel = std::mem::replace(
+            &mut *self.selected_channel.lock().unwrap(),
+            selected_channel,
+        );
         if was_open {
             if let Err(error) = self.start_microphone_stream() {
-                if let Some(recorder) = self.recorder.lock().unwrap().as_mut() {
-                    recorder.set_selected_channel(previous_channel);
-                }
+                *self.selected_channel.lock().unwrap() = previous_channel;
+                return Err(error);
+            }
+        }
+        drop(state);
+        Ok(())
+    }
+
+    /// Takes effect on the next open, so a warm stream is reopened.
+    pub fn update_airpods_mode(&self, enabled: bool) -> Result<(), anyhow::Error> {
+        let state = self.state.lock().unwrap();
+        if !matches!(*state, RecordingState::Idle) {
+            return Err(anyhow::anyhow!(
+                "Cannot change AirPods mode while recording"
+            ));
+        }
+
+        let was_open = *self.is_open.lock().unwrap();
+        if was_open {
+            self.close_generation.fetch_add(1, Ordering::SeqCst);
+            self.stop_microphone_stream();
+        }
+        let previous = self.airpods_mode.swap(enabled, Ordering::AcqRel);
+        if was_open {
+            if let Err(error) = self.start_microphone_stream() {
+                self.airpods_mode.store(previous, Ordering::Release);
                 return Err(error);
             }
         }
@@ -974,6 +1332,11 @@ impl AudioRecordingManager {
 
     pub fn cancel_generation(&self) -> u64 {
         self.cancel_generation.load(Ordering::Acquire)
+    }
+
+    /// Whether the last stopped recording's device sent only digital silence.
+    pub fn last_input_silent(&self) -> bool {
+        self.last_input_silent.load(Ordering::Acquire)
     }
 
     pub fn was_cancelled_since(&self, generation: u64) -> bool {
@@ -1013,17 +1376,13 @@ impl AudioRecordingManager {
                     }
                 }
 
-                let samples = if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
-                    match rec.stop() {
-                        Ok(buf) => buf,
-                        Err(e) => {
-                            error!("stop() failed: {e}");
-                            Vec::new()
-                        }
+                let samples = match self.recorder.lock().unwrap().as_ref() {
+                    Some(microphone) => self.collect_recording(microphone),
+                    None => {
+                        error!("Recorder not available");
+                        self.last_input_silent.store(false, Ordering::Release);
+                        Vec::new()
                     }
-                } else {
-                    error!("Recorder not available");
-                    Vec::new()
                 };
 
                 *self.is_recording.lock().unwrap() = false;
@@ -1077,8 +1436,8 @@ impl AudioRecordingManager {
                 self.set_state(&mut state, RecordingState::Idle);
                 drop(state);
 
-                if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
-                    let _ = rec.stop(); // Discard the result
+                if let Some(microphone) = self.recorder.lock().unwrap().as_ref() {
+                    let _ = self.collect_recording(microphone); // Discard the result
                 }
 
                 *self.is_recording.lock().unwrap() = false;
@@ -1097,5 +1456,80 @@ impl AudioRecordingManager {
             }
             RecordingState::Idle => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Read only, so running the tests never mutes anything.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn coreaudio_mute_reads_the_same_switch_as_applescript() {
+        let Some(coreaudio) = macos_output_mute::get() else {
+            return; // no output device with a mute switch, e.g. on CI
+        };
+        let out = std::process::Command::new("osascript")
+            .args(["-e", "output muted of (get volume settings)"])
+            .output()
+            .unwrap();
+        let applescript = String::from_utf8_lossy(&out.stdout).trim() == "true";
+        assert_eq!(coreaudio, applescript);
+    }
+
+    /// A recorder error, without touching a device: the request is rejected
+    /// before one is opened.
+    fn recorder_error() -> handy_recorder::Error {
+        let config = RecorderConfig {
+            sample_rate: Some(0),
+            ..RecorderConfig::speech()
+        };
+        match Recorder::<CaptureSink>::open(config) {
+            Err(error) => error,
+            Ok(_) => panic!("a 0 Hz output rate should be rejected"),
+        }
+    }
+
+    #[test]
+    fn recorder_errors_are_classified_through_added_context() {
+        let error = recorder_error();
+        assert_eq!(error.kind(), ErrorKind::UnsupportedFormat);
+
+        let wrapped = anyhow::Error::new(error).context("Failed to start recorder");
+        assert_eq!(
+            wrapped
+                .downcast_ref::<handy_recorder::Error>()
+                .map(handy_recorder::Error::kind),
+            Some(ErrorKind::UnsupportedFormat)
+        );
+        assert_eq!(recording_notice_code(&wrapped), NoticeCode::RecordingFailed);
+    }
+
+    #[test]
+    fn errors_from_outside_the_recorder_are_unknown() {
+        assert_eq!(
+            recording_notice_code(&anyhow::anyhow!("Already recording")),
+            NoticeCode::RecordingFailed
+        );
+    }
+
+    #[test]
+    fn microphone_config_maps_the_selected_channel() {
+        let all = microphone_config(None, None, false, 480);
+        assert_eq!(all.channels, Channels::MixToMono);
+        assert_eq!(all.sample_rate, Some(16_000));
+        assert_eq!(all.frames_per_chunk, Some(480));
+
+        let second = microphone_config(Some("id".into()), Some(1), false, 256);
+        assert_eq!(second.channels, Channels::Only(1));
+        assert_eq!(second.device.as_deref(), Some("id"));
+        assert_eq!(second.frames_per_chunk, Some(256));
+    }
+
+    #[test]
+    fn microphone_config_takes_the_headset_only_in_airpods_mode() {
+        assert!(!microphone_config(None, None, false, 480).take_headset);
+        assert!(microphone_config(None, None, true, 480).take_headset);
     }
 }

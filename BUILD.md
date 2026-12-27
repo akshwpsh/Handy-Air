@@ -9,6 +9,10 @@ This guide covers how to set up the development environment and build Handy from
 - [Rust](https://rustup.rs/) (latest stable)
 - [Bun](https://bun.sh/) package manager
 - [Tauri Prerequisites](https://tauri.app/start/prerequisites/)
+- [CMake](https://cmake.org/download/) (must be on `PATH`):
+  - macOS: `brew install cmake`
+  - Windows: `winget install Kitware.CMake`
+  - Linux: included in the package lists below
 
 ### Platform-Specific Requirements
 
@@ -17,31 +21,10 @@ This guide covers how to set up the development environment and build Handy from
 - Xcode Command Line Tools
 - Install with: `xcode-select --install`
 
-##### Intel Mac (x86_64)
-
-Prebuilt ONNX Runtime binaries are not available for Intel Macs. Install ONNX Runtime via Homebrew and link dynamically:
-
-```bash
-brew install onnxruntime
-ORT_LIB_LOCATION=$(brew --prefix onnxruntime)/lib ORT_PREFER_DYNAMIC_LINK=1 bun run tauri dev
-```
-
-The same environment variables apply for production builds:
-
-```bash
-ORT_LIB_LOCATION=$(brew --prefix onnxruntime)/lib ORT_PREFER_DYNAMIC_LINK=1 bun run tauri build
-```
-
 #### Windows
 
 - Microsoft C++ Build Tools: Visual Studio 2019/2022 with C++ development
   tools, or Visual Studio Build Tools 2019/2022
-- [CMake](https://cmake.org/download/) (must be on `PATH`):
-
-  ```powershell
-  winget install Kitware.CMake
-  ```
-
 - [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) from LunarG — required to
   build the Vulkan GPU backend (`vulkan-shaders-gen` needs the SDK's headers
   and `glslc`):
