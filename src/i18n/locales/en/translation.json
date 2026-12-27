@@ -607,6 +607,10 @@
         "remove": "Remove {{word}}",
         "duplicate": "\"{{word}}\" already exists"
       },
+      "learnCustomWords": {
+        "title": "Learn Words Automatically",
+        "description": "When post-processing corrects the same misheard name twice, add it to your custom words. Sends one short extra request to your post-processing provider after each dictation."
+      },
       "voiceActivityDetection": {
         "title": "Voice Activity Detection",
         "description": "Filter silence from recordings. Streaming-capable models use a longer VAD tail; disabling VAD records raw audio."

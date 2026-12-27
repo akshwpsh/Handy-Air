@@ -607,6 +607,10 @@
         "remove": "Usuń {{word}}",
         "duplicate": "\"{{word}}\" już istnieje"
       },
+      "learnCustomWords": {
+        "title": "Automatyczna nauka słów",
+        "description": "Gdy postproces dwukrotnie poprawi tę samą źle usłyszaną nazwę, zostanie ona dodana do słów niestandardowych. Po każdym dyktowaniu wysyła jedno krótkie dodatkowe zapytanie do dostawcy postprocesu."
+      },
       "voiceActivityDetection": {
         "title": "Wykrywanie aktywności głosowej",
         "description": "Odfiltrowuje ciszę z nagrań. Modele obsługujące streaming używają dłuższego marginesu VAD; wyłączenie VAD nagrywa surowy dźwięk."

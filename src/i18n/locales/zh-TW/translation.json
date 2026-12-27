@@ -607,6 +607,10 @@
         "remove": "刪除 {{word}}",
         "duplicate": "「{{word}}」已存在"
       },
+      "learnCustomWords": {
+        "title": "自動學習詞彙",
+        "description": "當後處理兩次更正同一個聽錯的名稱時，會將其加入自訂詞彙。每次聽寫後會向後處理供應商額外傳送一個簡短請求。"
+      },
       "voiceActivityDetection": {
         "title": "語音活動偵測",
         "description": "過濾錄音中的靜音。支援串流的模型會使用較長的 VAD 尾段；停用 VAD 則會錄製原始音訊"

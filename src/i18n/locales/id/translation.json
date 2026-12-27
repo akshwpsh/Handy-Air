@@ -607,6 +607,10 @@
         "remove": "Hapus {{word}}",
         "duplicate": "\"{{word}}\" sudah ada"
       },
+      "learnCustomWords": {
+        "title": "Pelajari Kata Secara Otomatis",
+        "description": "Saat pascapemrosesan memperbaiki nama yang salah dengar yang sama dua kali, nama itu ditambahkan ke kata khusus Anda. Mengirim satu permintaan singkat tambahan ke penyedia pascapemrosesan setelah setiap dikte."
+      },
       "voiceActivityDetection": {
         "title": "Deteksi Aktivitas Suara",
         "description": "Saring keheningan dari rekaman. Model yang mendukung streaming menggunakan ekor VAD yang lebih panjang; menonaktifkan VAD akan merekam audio mentah."

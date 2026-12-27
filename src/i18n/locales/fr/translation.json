@@ -607,6 +607,10 @@
         "remove": "Supprimer {{word}}",
         "duplicate": "\"{{word}}\" existe déjà"
       },
+      "learnCustomWords": {
+        "title": "Apprendre les mots automatiquement",
+        "description": "Lorsque le post-traitement corrige deux fois le même nom mal entendu, il est ajouté à vos mots personnalisés. Envoie une courte requête supplémentaire au fournisseur de post-traitement après chaque dictée."
+      },
       "voiceActivityDetection": {
         "title": "Détection d'activité vocale (VAD)",
         "description": "Filtre le silence des enregistrements. Les modèles compatibles avec le streaming utilisent une marge de détection VAD plus longue ; désactiver le VAD enregistre l'audio brut."

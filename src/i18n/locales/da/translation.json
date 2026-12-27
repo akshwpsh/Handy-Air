@@ -607,6 +607,10 @@
         "remove": "Fjern {{word}}",
         "duplicate": "\"{{word}}\" findes allerede"
       },
+      "learnCustomWords": {
+        "title": "Lær ord automatisk",
+        "description": "Når efterbehandlingen retter det samme forkert hørte navn to gange, føjes det til dine brugerdefinerede ord. Sender én kort ekstra anmodning til efterbehandlingsudbyderen efter hver diktering."
+      },
       "voiceActivityDetection": {
         "title": "Stemmeaktivitetsdetektion",
         "description": "Filtrer stilhed fra optagelser. Streaming-modeller bruger en længere VAD-hale; deaktivering af VAD optager rå lyd."

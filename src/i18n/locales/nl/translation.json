@@ -607,6 +607,10 @@
         "remove": "{{word}} verwijderen",
         "duplicate": "\"{{word}}\" bestaat al"
       },
+      "learnCustomWords": {
+        "title": "Woorden automatisch leren",
+        "description": "Wanneer de nabewerking dezelfde verkeerd verstane naam twee keer corrigeert, wordt die toegevoegd aan je aangepaste woorden. Stuurt na elk dictaat één kort extra verzoek naar de nabewerkingsprovider."
+      },
       "voiceActivityDetection": {
         "title": "Spraakactiviteitsdetectie (VAD)",
         "description": "Filter stilte uit opnames. Streaming-modellen gebruiken een langere VAD-uitloop; het uitschakelen van VAD neemt de ruwe audio op."

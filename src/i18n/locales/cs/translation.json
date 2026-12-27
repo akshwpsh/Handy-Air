@@ -607,6 +607,10 @@
         "remove": "Odebrat {{word}}",
         "duplicate": "\"{{word}}\" již existuje"
       },
+      "learnCustomWords": {
+        "title": "Učit se slova automaticky",
+        "description": "Když následné zpracování dvakrát opraví stejný špatně rozpoznaný název, přidá se mezi vlastní slova. Po každém diktování odešle poskytovateli následného zpracování jeden krátký požadavek navíc."
+      },
       "voiceActivityDetection": {
         "title": "Detekce hlasové aktivity",
         "description": "Odfiltruje ticho z nahrávek. Modely podporující streaming používají delší doběh VAD; vypnutí VAD nahrává surový zvuk."

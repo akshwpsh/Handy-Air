@@ -915,7 +915,21 @@ pub fn change_whats_new_last_seen_version_setting(
 #[specta::specta]
 pub fn update_custom_words(app: AppHandle, words: Vec<String>) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
+    crate::word_learning::note_manual_edit(
+        &mut settings.learned_words,
+        &settings.custom_words,
+        &words,
+    );
     settings.custom_words = words;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_learn_custom_words_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.learn_custom_words = enabled;
     settings::write_settings(&app, settings);
     Ok(())
 }

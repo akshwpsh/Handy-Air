@@ -607,6 +607,10 @@
         "remove": "{{word}} Kaldır",
         "duplicate": "\"{{word}}\" zaten mevcut"
       },
+      "learnCustomWords": {
+        "title": "Kelimeleri Otomatik Öğren",
+        "description": "Son işleme aynı yanlış duyulan adı iki kez düzelttiğinde, ad özel kelimelerinize eklenir. Her dikteden sonra son işleme sağlayıcısına kısa bir ek istek gönderir."
+      },
       "voiceActivityDetection": {
         "title": "Ses Etkinliği Algılama",
         "description": "Kayıtlardaki sessizliği filtreler. Akış destekli modeller daha uzun bir VAD kuyruğu kullanır; VAD devre dışı bırakıldığında ham ses kaydedilir."

@@ -607,6 +607,10 @@
         "remove": "{{word}} 제거",
         "duplicate": "\"{{word}}\"이(가) 이미 존재합니다"
       },
+      "learnCustomWords": {
+        "title": "단어 자동 학습",
+        "description": "잘못 들은 같은 이름을 후처리가 두 번 고치면 사용자 정의 단어에 추가합니다. 받아쓰기가 끝날 때마다 후처리 제공자에게 짧은 요청을 한 번 더 보냅니다."
+      },
       "voiceActivityDetection": {
         "title": "음성 활동 감지",
         "description": "녹음에서 무음 구간을 걸러냅니다. 스트리밍 지원 모델은 더 긴 VAD 테일을 사용하며, VAD를 끄면 원본 오디오가 그대로 녹음됩니다."

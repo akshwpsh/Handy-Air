@@ -607,6 +607,10 @@
         "remove": "Remover {{word}}",
         "duplicate": "\"{{word}}\" já existe"
       },
+      "learnCustomWords": {
+        "title": "Aprender palavras automaticamente",
+        "description": "Quando o pós-processamento corrige duas vezes o mesmo nome mal ouvido, ele é adicionado às suas palavras personalizadas. Envia uma breve solicitação extra ao provedor de pós-processamento após cada ditado."
+      },
       "voiceActivityDetection": {
         "title": "Detecção de atividade de voz",
         "description": "Filtra o silêncio das gravações. Modelos com suporte a streaming usam uma cauda de VAD mais longa; desativar o VAD grava o áudio bruto."

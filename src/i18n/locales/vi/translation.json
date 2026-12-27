@@ -607,6 +607,10 @@
         "remove": "Xóa {{word}}",
         "duplicate": "\"{{word}}\" đã tồn tại"
       },
+      "learnCustomWords": {
+        "title": "Tự động học từ",
+        "description": "Khi hậu xử lý sửa cùng một tên bị nghe nhầm hai lần, tên đó được thêm vào từ tùy chỉnh. Gửi thêm một yêu cầu ngắn đến nhà cung cấp hậu xử lý sau mỗi lần đọc."
+      },
       "voiceActivityDetection": {
         "title": "Phát hiện hoạt động giọng nói",
         "description": "Lọc bỏ khoảng lặng khỏi bản ghi. Các mô hình hỗ trợ truyền trực tiếp dùng đuôi VAD dài hơn; tắt VAD sẽ ghi âm thanh thô."

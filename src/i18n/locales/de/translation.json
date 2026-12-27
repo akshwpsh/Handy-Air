@@ -607,6 +607,10 @@
         "remove": "{{word}} entfernen",
         "duplicate": "\"{{word}}\" existiert bereits"
       },
+      "learnCustomWords": {
+        "title": "Wörter automatisch lernen",
+        "description": "Wenn die Nachbearbeitung denselben falsch verstandenen Namen zweimal korrigiert, wird er zu den benutzerdefinierten Wörtern hinzugefügt. Sendet nach jedem Diktat eine kurze zusätzliche Anfrage an den Nachbearbeitungsanbieter."
+      },
       "voiceActivityDetection": {
         "title": "Sprachaktivitätserkennung (VAD)",
         "description": "Filtert Stille aus Aufnahmen. Streamingfähige Modelle verwenden ein längeres VAD-Ende; das Deaktivieren von VAD nimmt Rohaudio auf."

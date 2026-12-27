@@ -389,6 +389,16 @@ impl std::ops::DerefMut for SecretMap {
     }
 }
 
+/// What Word Learning remembers besides the custom words themselves.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, Type)]
+#[serde(default)]
+pub struct LearnedWords {
+    /// Corrected words not learned yet, with how many dictations had them.
+    pub pending: HashMap<String, u32>,
+    /// Words the user removed, which must not be learned again.
+    pub rejected: Vec<String>,
+}
+
 /// A single secret value. Behaves like a `String` everywhere except `Debug`,
 /// where it redacts itself so keys cannot reach the logs. Like [`SecretMap`],
 /// this is a logging guard only — the value is stored in plain text in
@@ -498,6 +508,12 @@ pub struct AppSettings {
     pub log_level: LogLevel,
     #[serde(default)]
     pub custom_words: Vec<String>,
+    /// Word Learning: add names that Post-processing keeps correcting to
+    /// `custom_words`. Runs only after a post-processed dictation.
+    #[serde(default = "default_learn_custom_words")]
+    pub learn_custom_words: bool,
+    #[serde(default)]
+    pub learned_words: LearnedWords,
     #[serde(default)]
     pub model_unload_timeout: ModelUnloadTimeout,
     #[serde(default = "default_word_correction_threshold")]
@@ -927,6 +943,10 @@ fn default_transcription_api_model() -> String {
     DEFAULT_TRANSCRIPTION_API_MODEL.to_string()
 }
 
+fn default_learn_custom_words() -> bool {
+    true
+}
+
 /// 0 makes the cleanup repeatable: measured on Groq qwen/qwen3.8-27b with ten
 /// Korean dictations sent twice each, 9 of 10 came back identical at 0, against
 /// 2 of 10 with no temperature sent, which also invented words in one answer.
@@ -1228,6 +1248,8 @@ pub fn get_default_settings() -> AppSettings {
         debug_mode: false,
         log_level: default_log_level(),
         custom_words: Vec::new(),
+        learn_custom_words: default_learn_custom_words(),
+        learned_words: LearnedWords::default(),
         model_unload_timeout: ModelUnloadTimeout::default(),
         word_correction_threshold: default_word_correction_threshold(),
         history_limit: default_history_limit(),

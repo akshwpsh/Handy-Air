@@ -607,6 +607,10 @@
         "remove": "Eltávolítás: {{word}}",
         "duplicate": "„{{word}}” már szerepel a listában"
       },
+      "learnCustomWords": {
+        "title": "Szavak automatikus tanulása",
+        "description": "Ha az utófeldolgozás kétszer javítja ugyanazt a félrehallott nevet, az bekerül az egyéni szavak közé. Minden diktálás után egy rövid további kérést küld az utófeldolgozási szolgáltatónak."
+      },
       "voiceActivityDetection": {
         "title": "Hangaktivitás-észlelés",
         "description": "A csend kiszűrése a felvételekből. A valós idejű modellek hosszabb VAD-lecsengést használnak; ha kikapcsolod a VAD-ot, a nyers hangot rögzíti."

@@ -363,6 +363,8 @@ async fn post_process_transcription(
         return PostProcessOutcome::Failed("the selected prompt is empty".to_string());
     }
 
+    let prompt = crate::word_learning::with_glossary(&prompt, &settings.custom_words);
+
     debug!(
         "Starting LLM post-processing with provider '{}' (model: {})",
         provider.id, model
@@ -972,6 +974,16 @@ impl ShortcutAction for TranscribeAction {
                                 utils::hide_recording_overlay(&ah);
                                 set_tray_state(&ah, TrayIconState::Idle);
                                 return;
+                            }
+
+                            // Only here, not for History retries: retrying
+                            // one recording would count as hearing it twice.
+                            if let Some(fixed) = &processed.post_processed_text {
+                                crate::word_learning::learn_in_background(
+                                    &ah,
+                                    &transcription,
+                                    fixed,
+                                );
                             }
 
                             // Save to history if WAV was saved

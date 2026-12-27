@@ -54,3 +54,9 @@ user-chosen prompt. Performed by a Provider, which may be a hosted service, a
 server on the user's own network, or Apple Intelligence. Never a bundled local
 model.
 _Avoid_: LLM cleanup, refinement, AI formatting
+
+**Word Learning**:
+Adding a name or term to the user's custom words after Post-processing has
+corrected its misheard form in two dictations. Asks the Post-processing
+Provider, so it never runs without Post-processing.
+_Avoid_: auto dictionary, training, AI learning
